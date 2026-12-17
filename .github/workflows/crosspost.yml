@@ -60,17 +60,18 @@ jobs:
         env:
           TWITTER_AUTH_TOKEN: ${{ secrets.TWITTER_AUTH_TOKEN }}
           TWITTER_CT0: ${{ secrets.TWITTER_CT0 }}
-          TWITTER_TARGET_USERNAME: ${{ secrets.TWITTER_TARGET_USERNAME }}
+          TWITTER_TARGET_USERNAME: ${{ secrets.TWITTER_TARGET_USERNAME || vars.TWITTER_TARGET_USERNAME }}
           BLUESKY_IDENTIFIER: ${{ secrets.BLUESKY_IDENTIFIER }}
           BLUESKY_PASSWORD: ${{ secrets.BLUESKY_PASSWORD }}
           MASTODON_INSTANCE_URL: ${{ secrets.MASTODON_INSTANCE_URL }}
           MASTODON_ACCESS_TOKEN: ${{ secrets.MASTODON_ACCESS_TOKEN }}
           CROSSPOST_MAPPINGS_JSON: ${{ secrets.CROSSPOST_MAPPINGS_JSON }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ -z "$TWITTER_AUTH_TOKEN" ] || [ -z "$TWITTER_CT0" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "⚠️ Skipping run: set TWITTER_AUTH_TOKEN and TWITTER_CT0 in repository Secrets to activate autonomous cross-posting."
-            exit 0
+            echo "::error::Missing TWITTER_AUTH_TOKEN or TWITTER_CT0 in repository Secrets."
+            [ "$EVENT_NAME" = "workflow_dispatch" ] && exit 1 || exit 0
           fi
           has_bsky=false
           has_masto=false
@@ -78,8 +79,8 @@ jobs:
           [ -n "$MASTODON_INSTANCE_URL" ] && [ -n "$MASTODON_ACCESS_TOKEN" ] && has_masto=true
           if [ -z "$CROSSPOST_MAPPINGS_JSON" ] && { [ -z "$TWITTER_TARGET_USERNAME" ] || { [ "$has_bsky" = false ] && [ "$has_masto" = false ]; }; }; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "⚠️ Skipping run: configure TWITTER_TARGET_USERNAME plus Bluesky and/or Mastodon secrets (or CROSSPOST_MAPPINGS_JSON)."
-            exit 0
+            echo "::error::Missing TWITTER_TARGET_USERNAME (the X handle to mirror, without @) or destination credentials."
+            [ "$EVENT_NAME" = "workflow_dispatch" ] && exit 1 || exit 0
           fi
           echo "ready=true" >> "$GITHUB_OUTPUT"
 
@@ -137,7 +138,7 @@ jobs:
           TWITTER_CT0: ${{ secrets.TWITTER_CT0 }}
           TWITTER_BACKUP_AUTH_TOKEN: ${{ secrets.TWITTER_BACKUP_AUTH_TOKEN }}
           TWITTER_BACKUP_CT0: ${{ secrets.TWITTER_BACKUP_CT0 }}
-          TWITTER_TARGET_USERNAME: ${{ secrets.TWITTER_TARGET_USERNAME }}
+          TWITTER_TARGET_USERNAME: ${{ secrets.TWITTER_TARGET_USERNAME || vars.TWITTER_TARGET_USERNAME }}
           BLUESKY_IDENTIFIER: ${{ secrets.BLUESKY_IDENTIFIER }}
           BLUESKY_PASSWORD: ${{ secrets.BLUESKY_PASSWORD }}
           BLUESKY_SERVICE_URL: ${{ secrets.BLUESKY_SERVICE_URL }}
