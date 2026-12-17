@@ -1,0 +1,976 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tweets-2-Bsky Dashboard</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
+    <style>
+        :root {
+            --primary-color: #0ea5e9; /* Sky blue */
+            --primary-hover: #0284c7;
+            --bg-light: #f1f5f9;
+            --card-light: #ffffff;
+            --text-light: #334155;
+            --bg-dark: #0f172a;
+            --card-dark: #1e293b;
+            --text-dark: #f1f5f9;
+            --border-radius: 12px;
+        }
+        body { 
+            font-family: 'Inter', system-ui, -apple-system, sans-serif;
+            background-color: var(--bg-light);
+            color: var(--text-light);
+            transition: background-color 0.3s, color 0.3s;
+        }
+        [data-bs-theme="dark"] body {
+            background-color: var(--bg-dark);
+            color: var(--text-dark);
+        }
+        
+        .navbar {
+            background-color: var(--card-light) !important;
+            box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1);
+        }
+        [data-bs-theme="dark"] .navbar {
+            background-color: var(--card-dark) !important;
+            border-bottom: 1px solid rgba(255,255,255,0.05);
+        }
+
+        .card { 
+            border: none; 
+            border-radius: var(--border-radius); 
+            box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
+            background-color: var(--card-light);
+            margin-bottom: 1.5rem;
+            overflow: hidden;
+        }
+        [data-bs-theme="dark"] .card {
+            background-color: var(--card-dark);
+            box-shadow: none;
+            border: 1px solid rgba(255,255,255,0.05);
+        }
+        
+        .card-header {
+            background-color: transparent;
+            border-bottom: 1px solid rgba(0,0,0,0.05);
+            padding: 1rem 1.5rem;
+            font-weight: 600;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        [data-bs-theme="dark"] .card-header {
+            border-bottom-color: rgba(255,255,255,0.05);
+        }
+
+        .btn-primary { 
+            background-color: var(--primary-color); 
+            border: none; 
+            font-weight: 500;
+            padding: 0.5rem 1rem;
+        }
+        .btn-primary:hover { background-color: var(--primary-hover); }
+        
+        .form-control, .form-select {
+            border-radius: 8px;
+            border-color: #cbd5e1;
+            padding: 0.6rem 0.8rem;
+        }
+        [data-bs-theme="dark"] .form-control, [data-bs-theme="dark"] .form-select {
+            background-color: #334155;
+            border-color: #475569;
+            color: #f1f5f9;
+        }
+        
+        .status-badge {
+            font-size: 0.75rem;
+            padding: 0.25rem 0.75rem;
+            border-radius: 9999px;
+            font-weight: 600;
+        }
+        
+        .table > :not(caption) > * > * { padding: 1rem; }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 999px;
+            display: inline-block;
+            margin-right: 8px;
+            background: #10b981;
+            box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15);
+        }
+        .status-queued {
+            background: #f59e0b;
+            box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.15);
+        }
+        .status-active {
+            background: #10b981;
+            box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15);
+        }
+        .status-backfilling {
+            background: #f97316;
+            box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.18);
+        }
+
+        .tweet-preview {
+            max-width: 300px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            font-family: monospace;
+            font-size: 0.9em;
+            color: #64748b;
+        }
+        [data-bs-theme="dark"] .tweet-preview { color: #94a3b8; }
+
+        .accordion-button:not(.collapsed) {
+            background-color: rgba(14, 165, 233, 0.1);
+            color: var(--primary-color);
+        }
+        [data-bs-theme="dark"] .accordion-button:not(.collapsed) {
+            background-color: rgba(14, 165, 233, 0.2);
+            color: var(--primary-color);
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://unpkg.com/axios/dist/axios.min.js"></script>
+
+    <script type="text/babel">
+        const { useState, useEffect, useCallback } = React;
+
+        function App() {
+            const [token, setToken] = useState(localStorage.getItem('token'));
+            const [darkMode, setDarkMode] = useState(() => localStorage.getItem('darkMode') === 'true');
+            const [view, setView] = useState(localStorage.getItem('token') ? 'dashboard' : 'login');
+            const [mappings, setMappings] = useState([]);
+            const [twitterConfig, setTwitterConfig] = useState({ authToken: '', ct0: '' });
+            const [aiConfig, setAiConfig] = useState({ provider: 'gemini', apiKey: '', model: '', baseUrl: '' });
+            const [recentActivity, setRecentActivity] = useState([]);
+            const [isAdmin, setIsAdmin] = useState(false);
+            const [status, setStatus] = useState({});
+            const [loading, setLoading] = useState(false);
+            const [error, setError] = useState('');
+            const [countdown, setCountdown] = useState('');
+            const [editingMapping, setEditingMapping] = useState(null);
+
+            const handleLogout = useCallback(() => {
+                localStorage.removeItem('token');
+                setToken(null);
+                setView('login');
+                setIsAdmin(false);
+            }, []);
+
+            const fetchStatus = useCallback(async () => {
+                if (!token) return;
+                try {
+                    const res = await axios.get('/api/status', { 
+                        headers: { Authorization: `Bearer ${token}` } 
+                    });
+                    setStatus(res.data);
+                } catch (err) {
+                    if (err.response?.status === 401) handleLogout();
+                }
+            }, [token, handleLogout]);
+
+            const fetchActivity = useCallback(async () => {
+                if (!token) return;
+                try {
+                    const res = await axios.get('/api/recent-activity?limit=20', { 
+                        headers: { Authorization: `Bearer ${token}` } 
+                    });
+                    setRecentActivity(res.data);
+                } catch (err) {
+                    console.error('Failed to fetch activity');
+                }
+            }, [token]);
+
+            const fetchData = useCallback(async () => {
+                if (!token) return;
+                try {
+                    const headers = { Authorization: `Bearer ${token}` };
+                    const [meRes, mapRes] = await Promise.all([
+                        axios.get('/api/me', { headers }),
+                        axios.get('/api/mappings', { headers })
+                    ]);
+                    setIsAdmin(meRes.data.isAdmin);
+                    setMappings(mapRes.data);
+                    if (meRes.data.isAdmin) {
+                        const twitRes = await axios.get('/api/twitter-config', { headers });
+                        setTwitterConfig(twitRes.data);
+                        const aiRes = await axios.get('/api/ai-config', { headers });
+                        setAiConfig(aiRes.data || { provider: 'gemini', apiKey: '' });
+                    }
+                    fetchStatus();
+                    fetchActivity();
+                } catch (err) {
+                    console.error('Failed to fetch data', err);
+                    if (err.response?.status === 401) handleLogout();
+                }
+            }, [token, fetchStatus, fetchActivity, handleLogout]);
+
+            useEffect(() => {
+                document.documentElement.setAttribute('data-bs-theme', darkMode ? 'dark' : 'light');
+                localStorage.setItem('darkMode', darkMode);
+            }, [darkMode]);
+
+            useEffect(() => {
+                if (token) {
+                    fetchData();
+                    setView('dashboard');
+                } else {
+                    setView('login');
+                }
+            }, [token, fetchData]);
+
+            useEffect(() => {
+                if (view !== 'dashboard' || !token) return;
+                const statusTimer = setInterval(fetchStatus, 2000);
+                const activityTimer = setInterval(fetchActivity, 7000);
+                return () => {
+                    clearInterval(statusTimer);
+                    clearInterval(activityTimer);
+                };
+            }, [view, token, fetchStatus, fetchActivity]);
+
+            useEffect(() => {
+                if (!status.nextCheckTime) return;
+                const updateCountdown = () => {
+                    const diff = status.nextCheckTime - Date.now();
+                    if (diff <= 0) {
+                        setCountdown('Checking...');
+                        return;
+                    }
+                    const mins = Math.floor(diff / 60000);
+                    const secs = Math.floor((diff % 60000) / 1000);
+                    setCountdown(`${mins}m ${secs}s`);
+                };
+                updateCountdown();
+                const timer = setInterval(updateCountdown, 1000);
+                return () => clearInterval(timer);
+            }, [status.nextCheckTime]);
+
+            // Handlers (Login, Register, Add/Edit/Delete Mapping, etc.)
+            const handleLogin = async (e) => {
+                e.preventDefault();
+                setError('');
+                const email = e.target.email.value;
+                const password = e.target.password.value;
+                try {
+                    const res = await axios.post('/api/login', { email, password });
+                    localStorage.setItem('token', res.data.token);
+                    setToken(res.data.token);
+                    setIsAdmin(res.data.isAdmin);
+                } catch (err) {
+                    setError('Invalid credentials');
+                }
+            };
+
+            const handleRegister = async (e) => {
+                e.preventDefault();
+                setError('');
+                const email = e.target.email.value;
+                const password = e.target.password.value;
+                try {
+                    await axios.post('/api/register', { email, password });
+                    setView('login');
+                    alert('Registration successful! Please login.');
+                } catch (err) {
+                    setError('User already exists');
+                }
+            };
+
+            const addMapping = async (e) => {
+                e.preventDefault();
+                setLoading(true);
+                const formData = new FormData(e.target);
+                try {
+                    await axios.post('/api/mappings', {
+                        owner: formData.get('owner'),
+                        twitterUsernames: formData.get('twitterUsernames'),
+                        bskyIdentifier: formData.get('bskyIdentifier'),
+                        bskyPassword: formData.get('bskyPassword'),
+                        bskyServiceUrl: formData.get('bskyServiceUrl')
+                    }, { headers: { Authorization: `Bearer ${token}` } });
+                    fetchData();
+                    e.target.reset();
+                } catch (err) {
+                    alert('Failed to add mapping');
+                }
+                setLoading(false);
+            };
+
+            const updateMapping = async (e) => {
+                e.preventDefault();
+                setLoading(true);
+                const formData = new FormData(e.target);
+                try {
+                    await axios.put(`/api/mappings/${editingMapping.id}`, {
+                        owner: formData.get('owner'),
+                        twitterUsernames: formData.get('twitterUsernames'),
+                        bskyIdentifier: formData.get('bskyIdentifier'),
+                        bskyPassword: formData.get('bskyPassword'),
+                        bskyServiceUrl: formData.get('bskyServiceUrl')
+                    }, { headers: { Authorization: `Bearer ${token}` } });
+                    fetchData();
+                    setEditingMapping(null);
+                } catch (err) {
+                    alert('Failed to update mapping');
+                }
+                setLoading(false);
+            };
+
+            const deleteMapping = async (id) => {
+                if (!confirm('Are you sure?')) return;
+                try {
+                    await axios.delete(`/api/mappings/${id}`, { headers: { Authorization: `Bearer ${token}` } });
+                    fetchData();
+                } catch (err) {
+                    alert('Failed to delete');
+                }
+            };
+
+            const runNow = async () => {
+                try {
+                    await axios.post('/api/run-now', {}, { headers: { Authorization: `Bearer ${token}` } });
+                    fetchStatus();
+                } catch (err) {
+                    alert('Failed to trigger check');
+                }
+            };
+
+            const runBackfill = async (id, label = 'Backfill') => {
+                const hasQueue = status.pendingBackfills && status.pendingBackfills.length > 0;
+                const isActiveBackfill = status.currentStatus?.state === 'backfilling';
+                if (hasQueue || isActiveBackfill) {
+                    const confirmMsg = `${label} is already running or queued. This will add a new request and replace any existing one for this account. Continue?`;
+                    if (!confirm(confirmMsg)) return;
+                }
+                const limit = prompt(`How many tweets to backfill per account?`, "15");
+                if (limit === null) return;
+                try {
+                    await axios.post(`/api/backfill/${id}`, { limit: parseInt(limit) || 15 }, { headers: { Authorization: `Bearer ${token}` } });
+                    fetchStatus();
+                } catch (err) {
+                    alert(err.response?.data?.error || 'Failed to queue backfill');
+                }
+            };
+
+            const clearAllBackfills = async () => {
+                if (!confirm('Stop all pending and running backfills?')) return;
+                try {
+                    await axios.post('/api/backfill/clear-all', {}, { headers: { Authorization: `Bearer ${token}` } });
+                    fetchStatus();
+                } catch (err) {
+                    alert('Failed to clear backfills');
+                }
+            };
+
+            const resetAndBackfill = async (id) => {
+                const hasQueue = status.pendingBackfills && status.pendingBackfills.length > 0;
+                const isActiveBackfill = status.currentStatus?.state === 'backfilling';
+                if (hasQueue || isActiveBackfill) {
+                    const confirmMsg = 'Backfill is already running or queued. This will add a new request and replace any existing one for this account. Continue?';
+                    if (!confirm(confirmMsg)) return;
+                }
+                const limit = prompt(`Reset cache and backfill how many tweets?`, "15");
+                if (limit === null) return;
+                try {
+                    await axios.delete(`/api/mappings/${id}/cache`, { headers: { Authorization: `Bearer ${token}` } });
+                    await axios.post(`/api/backfill/${id}`, { limit: parseInt(limit) || 15 }, { headers: { Authorization: `Bearer ${token}` } });
+                    fetchStatus();
+                } catch (err) {
+                    alert('Reset & Backfill failed');
+                }
+            };
+
+            const deleteAllPosts = async (id) => {
+                if (!confirm('DANGER: This will delete ALL posts on the associated Bluesky account. Are you absolutely sure?')) return;
+                const confirmName = prompt('Type "DELETE" to confirm:');
+                if (confirmName !== 'DELETE') return;
+                
+                try {
+                    const res = await axios.post(`/api/mappings/${id}/delete-all-posts`, {}, { headers: { Authorization: `Bearer ${token}` } });
+                    alert(res.data.message);
+                } catch (err) {
+                    alert('Failed to delete posts: ' + (err.response?.data?.error || err.message));
+                }
+            };
+
+            const updateTwitter = async (e) => {
+                e.preventDefault();
+                const formData = new FormData(e.target);
+                try {
+                    await axios.post('/api/twitter-config', {
+                        authToken: formData.get('authToken'),
+                        ct0: formData.get('ct0'),
+                        backupAuthToken: formData.get('backupAuthToken'),
+                        backupCt0: formData.get('backupCt0')
+                    }, { headers: { Authorization: `Bearer ${token}` } });
+                    alert('Twitter config updated!');
+                    fetchData();
+                } catch (err) {
+                    alert('Failed to update twitter config');
+                }
+            };
+
+            const updateAiConfig = async (e) => {
+                e.preventDefault();
+                const formData = new FormData(e.target);
+                try {
+                    await axios.post('/api/ai-config', {
+                        provider: formData.get('provider'),
+                        apiKey: formData.get('apiKey'),
+                        model: formData.get('model'),
+                        baseUrl: formData.get('baseUrl')
+                    }, { headers: { Authorization: `Bearer ${token}` } });
+                    alert('AI Config updated!');
+                    fetchData();
+                } catch (err) {
+                    alert('Failed to update AI config');
+                }
+            };
+
+            const handleExportConfig = async () => {
+                try {
+                    const response = await axios.get('/api/config/export', {
+                        headers: { Authorization: `Bearer ${token}` },
+                        responseType: 'blob',
+                    });
+                    const url = window.URL.createObjectURL(new Blob([response.data]));
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.setAttribute('download', `tweets-2-bsky-config-${new Date().toISOString().split('T')[0]}.json`);
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                } catch (err) {
+                    alert('Failed to export configuration');
+                }
+            };
+
+            const handleImportConfig = async (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+
+                if (!confirm('This will OVERWRITE your current accounts and settings (except login). Are you sure?')) {
+                    e.target.value = ''; // Reset input
+                    return;
+                }
+
+                const reader = new FileReader();
+                reader.onload = async (event) => {
+                    try {
+                        const config = JSON.parse(event.target.result);
+                        await axios.post('/api/config/import', config, {
+                            headers: { Authorization: `Bearer ${token}` }
+                        });
+                        alert('Configuration imported successfully! Reloading...');
+                        fetchData();
+                    } catch (err) {
+                        alert('Failed to import configuration: ' + (err.response?.data?.error || err.message));
+                    }
+                    e.target.value = ''; // Reset input
+                };
+                reader.readAsText(file);
+            };
+
+            if (view === 'login' || view === 'register' || !token) {
+                return (
+                    <div className="container d-flex justify-content-center align-items-center min-vh-100">
+                        <div className="card p-4 border-0 shadow-lg" style={{width: '400px'}}>
+                            <div className="text-center mb-4">
+                                <span className="material-icons text-primary" style={{fontSize: '48px'}}>swap_calls</span>
+                                <h4 className="mt-2 fw-bold">{view === 'login' ? 'Welcome Back' : 'Get Started'}</h4>
+                            </div>
+                            {error && <div className="alert alert-danger py-2 small">{error}</div>}
+                            <form onSubmit={view === 'login' ? handleLogin : handleRegister}>
+                                <div className="mb-3">
+                                    <label className="form-label small text-muted text-uppercase fw-bold">Email</label>
+                                    <input name="email" type="email" className="form-control" required />
+                                </div>
+                                <div className="mb-4">
+                                    <label className="form-label small text-muted text-uppercase fw-bold">Password</label>
+                                    <input name="password" type="password" className="form-control" required />
+                                </div>
+                                <button type="submit" className="btn btn-primary w-100 mb-3 shadow-sm">
+                                    {view === 'login' ? 'Login' : 'Create Account'}
+                                </button>
+                                <div className="text-center">
+                                    <a href="#" className="text-decoration-none small text-muted" onClick={() => setView(view === 'login' ? 'register' : 'login')}>
+                                        {view === 'login' ? 'Need an account? Register' : 'Have an account? Login'}
+                                    </a>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                );
+            }
+
+            const isBackfillQueued = (id) => status.pendingBackfills?.some(b => (b.id || b) === id);
+            const backfillEntry = (id) => status.pendingBackfills?.find(b => (b.id || b) === id);
+            const activeBackfillId = status.currentStatus?.backfillMappingId;
+            const isBackfillActive = (id) => status.currentStatus?.state === 'backfilling' && activeBackfillId === id;
+            
+            // Check if configs are set to collapse by default
+            const hasTwitterConfig = twitterConfig.authToken && twitterConfig.ct0;
+            const hasAiConfig = aiConfig.apiKey;
+
+            return (
+                <div>
+                    <nav className="navbar navbar-expand-lg sticky-top mb-4 py-3">
+                        <div className="container">
+                            <span className="navbar-brand d-flex align-items-center">
+                                <span className="material-icons me-2 text-primary">swap_calls</span>
+                                <span className="fw-bold">Tweets-2-Bsky</span>
+                            </span>
+                            <div className="d-flex align-items-center gap-3">
+                                <div className="d-none d-md-block text-end lh-1 me-2 border-end pe-3">
+                                    <div className="small fw-bold text-muted">NEXT RUN</div>
+                                    <div className="text-primary font-monospace">{countdown}</div>
+                                </div>
+                                <button className="btn btn-primary btn-sm d-flex align-items-center gap-2" onClick={runNow} title="Run Now">
+                                    <span className="material-icons" style={{fontSize: '18px'}}>play_arrow</span> Run Now
+                                </button>
+                                {isAdmin && status.pendingBackfills?.length > 0 && (
+                                    <button className="btn btn-outline-danger btn-sm d-flex align-items-center" onClick={clearAllBackfills} title="Clear Queue">
+                                        <span className="material-icons" style={{fontSize: '18px'}}>layers_clear</span>
+                                    </button>
+                                )}
+                                <div className="dropdown">
+                                    <button className="btn btn-link text-decoration-none text-muted p-0" data-bs-toggle="dropdown">
+                                        <span className="material-icons" style={{fontSize: '28px'}}>account_circle</span>
+                                    </button>
+                                    <ul className="dropdown-menu dropdown-menu-end border-0 shadow">
+                                        <li><button className="dropdown-item d-flex align-items-center" onClick={() => setDarkMode(!darkMode)}>
+                                            <span className="material-icons me-2 small">{darkMode ? 'light_mode' : 'dark_mode'}</span> Theme
+                                        </button></li>
+                                        <li><hr className="dropdown-divider"/></li>
+                                        <li><button className="dropdown-item d-flex align-items-center text-danger" onClick={handleLogout}>
+                                            <span className="material-icons me-2 small">logout</span> Logout
+                                        </button></li>
+                                    </ul>
+                                </div>
+                            </div>
+                        </div>
+                    </nav>
+
+                    <div className="container pb-5">
+                        {status.currentStatus && status.currentStatus.state !== 'idle' && (
+                            <div className="card mb-4 border-0 shadow-sm overflow-hidden">
+                                <div className="progress" style={{ height: '4px' }}>
+                                    <div 
+                                        className={`progress-bar progress-bar-striped progress-bar-animated ${status.currentStatus.state === 'backfilling' ? 'bg-warning' : 'bg-success'}`}
+                                        style={{ width: `${status.currentStatus.totalCount > 0 ? (status.currentStatus.processedCount / status.currentStatus.totalCount) * 100 : 100}%` }}
+                                    ></div>
+                                </div>
+                                <div className="card-body d-flex align-items-center justify-content-between py-3">
+                                    <div className="d-flex align-items-center">
+                                        <div className={`spinner-border spinner-border-sm me-3 ${status.currentStatus.state === 'backfilling' ? 'text-warning' : 'text-success'}`} role="status"></div>
+                                        <div>
+                                            <h6 className="mb-0 text-capitalize fw-bold">{status.currentStatus.state}...</h6>
+                                            <div className="text-muted small">
+                                                {status.currentStatus.currentAccount && <span className="fw-semibold">@{status.currentStatus.currentAccount}</span>}
+                                                <span className="mx-2">•</span>
+                                                {status.currentStatus.message}
+                                            </div>
+                                        </div>
+                                    </div>
+                                    {status.currentStatus.totalCount > 0 && (
+                                        <div className="text-end">
+                                            <div className="h5 mb-0 fw-bold">{Math.round((status.currentStatus.processedCount / status.currentStatus.totalCount) * 100)}%</div>
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
+                        <div className="row g-4">
+                            {/* Main Content Column */}
+                            <div className={isAdmin ? "col-lg-8" : "col-12"}>
+                                {/* Accounts List */}
+                                <div className="card">
+                                    <div className="card-header bg-transparent">
+                                        <span className="d-flex align-items-center gap-2">
+                                            <span className="material-icons text-primary">list</span> Active Accounts
+                                        </span>
+                                        <span className="badge bg-secondary bg-opacity-10 text-secondary">{mappings.length} configured</span>
+                                    </div>
+                                    <div className="card-body p-0">
+                                        {mappings.length === 0 ? (
+                                            <div className="text-center py-5 text-muted">
+                                                <span className="material-icons" style={{fontSize: '48px', opacity: 0.5}}>inbox</span>
+                                                <p className="mt-2">No accounts configured yet.</p>
+                                            </div>
+                                        ) : (
+                                            <div className="table-responsive">
+                                                <table className="table align-middle mb-0 table-hover">
+                                                    <thead className="bg-light">
+                                                        <tr className="text-uppercase small text-muted">
+                                                            <th className="fw-bold ps-4">Owner</th>
+                                                            <th className="fw-bold">Twitter Sources</th>
+                                                            <th className="fw-bold">Bluesky Target</th>
+                                                            <th className="fw-bold">Status</th>
+                                                            <th className="text-end fw-bold pe-4">Actions</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                        {mappings.map(m => (
+                                                            <tr key={m.id}>
+                                                                <td className="ps-4"><span className="fw-bold text-dark">{m.owner || 'System'}</span></td>
+                                                                <td>
+                                                                    <div className="d-flex flex-wrap gap-1">
+                                                                        {m.twitterUsernames.map(u => (
+                                                                            <span key={u} className="badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-10 fw-normal">@{u}</span>
+                                                                        ))}
+                                                                    </div>
+                                                                </td>
+                                                                <td className="small text-muted fw-medium">{m.bskyIdentifier}</td>
+                                                                <td>
+                                                                    <div className="d-flex align-items-center">
+                                                                        <span className={`status-dot ${isBackfillActive(m.id) ? 'status-backfilling' : (isBackfillQueued(m.id) ? 'status-queued' : 'status-active')}`}></span>
+                                                                        {isBackfillActive(m.id) ? (
+                                                                            <span className="badge bg-warning bg-opacity-10 text-warning border border-warning border-opacity-10">Backfilling</span>
+                                                                        ) : isBackfillQueued(m.id) ? (
+                                                                            <span className="badge bg-warning bg-opacity-10 text-warning border border-warning border-opacity-10">Queued #{backfillEntry(m.id)?.position || ''}</span>
+                                                                        ) : (
+                                                                            <span className="badge bg-success bg-opacity-10 text-success border border-success border-opacity-10">Active</span>
+                                                                        )}
+                                                                    </div>
+                                                                </td>
+                                                                <td className="text-end pe-4">
+                                                                    <div className="dropdown">
+                                                                        <button className="btn btn-light btn-sm" data-bs-toggle="dropdown">
+                                                                            <span className="material-icons" style={{fontSize: '18px'}}>more_horiz</span>
+                                                                        </button>
+                                                                        <ul className="dropdown-menu dropdown-menu-end border-0 shadow">
+                                                                            {isAdmin && (
+                                                                            <>
+                                                                                <li><button className="dropdown-item" onClick={() => setEditingMapping(m)}>Edit</button></li>
+                                                                                <li><button className="dropdown-item" onClick={() => runBackfill(m.id, 'Backfill')}>Backfill History</button></li>
+                                                                                <li><button className="dropdown-item text-warning" onClick={() => resetAndBackfill(m.id)}>Reset Cache & Backfill</button></li>
+                                                                                <li><button className="dropdown-item text-danger fw-bold" onClick={() => deleteAllPosts(m.id)}>Danger: Delete All Posts</button></li>
+                                                                                <li><hr className="dropdown-divider"/></li>
+                                                                            </>
+                                                                            )}
+                                                                            <li><button className="dropdown-item text-danger" onClick={() => deleteMapping(m.id)}>Delete</button></li>
+                                                                        </ul>
+                                                                    </div>
+                                                                </td>
+                                                            </tr>
+                                                        ))}
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {/* Recent Activity */}
+                                <div className="card">
+                                    <div className="card-header bg-transparent">
+                                        <span className="d-flex align-items-center gap-2">
+                                            <span className="material-icons text-info">history</span> Recent Activity
+                                        </span>
+                                    </div>
+                                    <div className="card-body p-0">
+                                        <div className="table-responsive">
+                                            <table className="table align-middle mb-0 table-hover table-sm">
+                                                <thead className="bg-light">
+                                                    <tr className="text-uppercase small text-muted">
+                                                        <th className="ps-4">Time</th>
+                                                        <th>Twitter User</th>
+                                                        <th>Status</th>
+                                                        <th>Details</th>
+                                                        <th className="text-end pe-4">Links</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    {recentActivity.map((log, idx) => (
+                                                        <tr key={idx}>
+                                                            <td className="ps-4 small text-muted" style={{whiteSpace: 'nowrap'}}>
+                                                                {new Date(log.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
+                                                            </td>
+                                                            <td><span className="fw-semibold text-primary">@{log.twitter_username}</span></td>
+                                                            <td>
+                                                                {log.status === 'migrated' ? 
+                                                                    <span className="badge bg-success bg-opacity-10 text-success">Migrated</span> :
+                                                                    (log.status === 'skipped' ? 
+                                                                        <span className="badge bg-secondary bg-opacity-10 text-secondary">Skipped</span> :
+                                                                        <span className="badge bg-danger bg-opacity-10 text-danger">Failed</span>
+                                                                    )
+                                                                }
+                                                            </td>
+                                                            <td className="small text-muted tweet-preview" title={log.tweet_text || log.twitter_id}>
+                                                                {log.tweet_text || `ID: ${log.twitter_id}`}
+                                                            </td>
+                                                            <td className="text-end pe-4">
+                                                                {log.bsky_uri && (
+                                                                    <a href={`https://bsky.app/profile/${log.bsky_identifier}/post/${log.bsky_uri.split('/').pop()}`} target="_blank" className="btn btn-link btn-sm p-0 text-decoration-none">
+                                                                        <span className="material-icons" style={{fontSize: '16px'}}>open_in_new</span>
+                                                                    </a>
+                                                                )}
+                                                            </td>
+                                                        </tr>
+                                                    ))}
+                                                    {recentActivity.length === 0 && (
+                                                        <tr><td colSpan="5" className="text-center py-4 text-muted">No recent activity found.</td></tr>
+                                                    )}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Sidebar Column (Config) */}
+                            {isAdmin && (
+                            <div className="col-lg-4">
+                                <div className="card">
+                                    <div className="card-header">
+                                        <span className="d-flex align-items-center gap-2">
+                                            <span className="material-icons text-muted">settings</span> Settings
+                                        </span>
+                                    </div>
+                                    <div className="card-body p-0">
+                                        <div className="accordion accordion-flush" id="configAccordion">
+                                            {/* Twitter Config */}
+                                            <div className="accordion-item">
+                                                <h2 className="accordion-header">
+                                                    <button 
+                                                        className={`accordion-button ${hasTwitterConfig ? 'collapsed' : ''}`} 
+                                                        type="button" 
+                                                        data-bs-toggle="collapse" 
+                                                        data-bs-target="#twitterConfig"
+                                                    >
+                                                        <div className="d-flex align-items-center w-100 me-3">
+                                                            <span className="material-icons me-2 small">tag</span> 
+                                                            Twitter Auth
+                                                            {hasTwitterConfig && <span className="ms-auto badge bg-success bg-opacity-10 text-success border border-success border-opacity-10">Configured</span>}
+                                                        </div>
+                                                    </button>
+                                                </h2>
+                                                <div id="twitterConfig" className={`accordion-collapse collapse ${!hasTwitterConfig ? 'show' : ''}`} data-bs-parent="#configAccordion">
+                                                    <div className="accordion-body bg-light bg-opacity-50">
+                                                        <form onSubmit={updateTwitter}>
+                                                            <div className="mb-3">
+                                                                <label className="form-label small fw-bold text-muted">Primary Auth Token</label>
+                                                                <input name="authToken" defaultValue={twitterConfig.authToken} className="form-control form-control-sm" placeholder="auth_token" required />
+                                                            </div>
+                                                            <div className="mb-3">
+                                                                <label className="form-label small fw-bold text-muted">Primary CT0</label>
+                                                                <input name="ct0" defaultValue={twitterConfig.ct0} className="form-control form-control-sm" placeholder="ct0" required />
+                                                            </div>
+                                                            
+                                                            <div className="border-top my-3 pt-3">
+                                                                <h6 className="small text-uppercase text-muted fw-bold mb-3">Backup Credentials (Optional)</h6>
+                                                                <div className="mb-3">
+                                                                    <label className="form-label small fw-bold text-muted">Backup Auth Token</label>
+                                                                    <input name="backupAuthToken" defaultValue={twitterConfig.backupAuthToken} className="form-control form-control-sm" placeholder="auth_token" />
+                                                                </div>
+                                                                <div className="mb-3">
+                                                                    <label className="form-label small fw-bold text-muted">Backup CT0</label>
+                                                                    <input name="backupCt0" defaultValue={twitterConfig.backupCt0} className="form-control form-control-sm" placeholder="ct0" />
+                                                                </div>
+                                                            </div>
+
+                                                            <button className="btn btn-primary btn-sm w-100">Save Credentials</button>
+                                                        </form>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* AI Config */}
+                                            <div className="accordion-item">
+                                                <h2 className="accordion-header">
+                                                    <button 
+                                                        className={`accordion-button ${hasAiConfig ? 'collapsed' : ''}`} 
+                                                        type="button" 
+                                                        data-bs-toggle="collapse" 
+                                                        data-bs-target="#aiConfig"
+                                                    >
+                                                        <div className="d-flex align-items-center w-100 me-3">
+                                                            <span className="material-icons me-2 small">smart_toy</span> 
+                                                            AI Settings
+                                                            {hasAiConfig && <span className="ms-auto badge bg-success bg-opacity-10 text-success border border-success border-opacity-10">Configured</span>}
+                                                        </div>
+                                                    </button>
+                                                </h2>
+                                                <div id="aiConfig" className={`accordion-collapse collapse ${!hasAiConfig ? 'show' : ''}`} data-bs-parent="#configAccordion">
+                                                    <div className="accordion-body bg-light bg-opacity-50">
+                                                        <form onSubmit={updateAiConfig}>
+                                                            <div className="mb-2">
+                                                                <label className="form-label small fw-bold text-muted">Provider</label>
+                                                                <select 
+                                                                    name="provider" 
+                                                                    className="form-select form-select-sm" 
+                                                                    defaultValue={aiConfig.provider}
+                                                                    onChange={(e) => setAiConfig({...aiConfig, provider: e.target.value})}
+                                                                >
+                                                                    <option value="gemini">Google Gemini</option>
+                                                                    <option value="openai">OpenAI / OpenRouter</option>
+                                                                    <option value="anthropic">Anthropic</option>
+                                                                    <option value="custom">Custom</option>
+                                                                </select>
+                                                            </div>
+                                                            <div className="mb-2">
+                                                                <label className="form-label small fw-bold text-muted">API Key</label>
+                                                                <input 
+                                                                    name="apiKey" 
+                                                                    defaultValue={aiConfig.apiKey} 
+                                                                    className="form-control form-control-sm" 
+                                                                    type="password"
+                                                                    placeholder="sk-..." 
+                                                                />
+                                                            </div>
+                                                            {(aiConfig.provider !== 'gemini') && (
+                                                                <>
+                                                                    <div className="mb-2">
+                                                                        <label className="form-label small fw-bold text-muted">Model ID</label>
+                                                                        <input name="model" defaultValue={aiConfig.model} className="form-control form-control-sm" placeholder="gpt-4o" />
+                                                                    </div>
+                                                                    <div className="mb-2">
+                                                                        <label className="form-label small fw-bold text-muted">Base URL</label>
+                                                                        <input name="baseUrl" defaultValue={aiConfig.baseUrl} className="form-control form-control-sm" placeholder="https://api..." />
+                                                                    </div>
+                                                                </>
+                                                            )}
+                                                            <button className="btn btn-primary btn-sm w-100 mt-2">Save AI Config</button>
+                                                        </form>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* Add Account */}
+                                            <div className="accordion-item">
+                                                <h2 className="accordion-header">
+                                                    <button className="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#addAccount">
+                                                        <div className="d-flex align-items-center w-100 me-3">
+                                                            <span className="material-icons me-2 small">person_add</span> 
+                                                            Add Account
+                                                        </div>
+                                                    </button>
+                                                </h2>
+                                                <div id="addAccount" className="accordion-collapse collapse" data-bs-parent="#configAccordion">
+                                                    <div className="accordion-body bg-light bg-opacity-50">
+                                                        <form onSubmit={addMapping}>
+                                                            <div className="mb-2">
+                                                                <input name="owner" placeholder="Owner Name" className="form-control form-control-sm" required />
+                                                            </div>
+                                                            <div className="mb-2">
+                                                                <input name="twitterUsernames" placeholder="Twitter User(s)" className="form-control form-control-sm" required />
+                                                            </div>
+                                                            <div className="mb-2">
+                                                                <input name="bskyIdentifier" placeholder="Bluesky Handle" className="form-control form-control-sm" required />
+                                                            </div>
+                                                            <div className="mb-2">
+                                                                <input name="bskyPassword" type="password" placeholder="App Password" className="form-control form-control-sm" required />
+                                                            </div>
+                                                            <div className="mb-3">
+                                                                <input name="bskyServiceUrl" defaultValue="https://bsky.social" className="form-control form-control-sm" />
+                                                            </div>
+                                                            <button className="btn btn-success btn-sm w-100">Add Account</button>
+                                                        </form>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {/* Data Management */}
+                                <div className="card mt-4">
+                                    <div className="card-header">
+                                        <span className="d-flex align-items-center gap-2">
+                                            <span className="material-icons text-muted">save</span> Data Management
+                                        </span>
+                                    </div>
+                                    <div className="card-body">
+                                        <div className="d-grid gap-2">
+                                            <button onClick={handleExportConfig} className="btn btn-outline-secondary btn-sm d-flex align-items-center justify-content-center gap-2">
+                                                <span className="material-icons" style={{fontSize: '18px'}}>download</span> Export Configuration
+                                            </button>
+                                            <div className="position-relative">
+                                                <input 
+                                                    type="file" 
+                                                    accept=".json" 
+                                                    className="form-control d-none" 
+                                                    id="importConfigInput"
+                                                    onChange={handleImportConfig}
+                                                />
+                                                <button onClick={() => document.getElementById('importConfigInput').click()} className="btn btn-outline-primary btn-sm w-100 d-flex align-items-center justify-content-center gap-2">
+                                                    <span className="material-icons" style={{fontSize: '18px'}}>upload</span> Import Configuration
+                                                </button>
+                                            </div>
+                                        </div>
+                                        <div className="form-text small mt-2 text-center">
+                                            Exports accounts, Twitter keys, and AI settings. User logins are NOT exported.
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            )}
+                        </div>
+                    </div>
+                    
+                    {/* Edit Modal */}
+                    {editingMapping && (
+                        <div className="modal d-block" style={{backgroundColor: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(4px)'}} tabIndex="-1">
+                          <div className="modal-dialog modal-dialog-centered">
+                            <div className="modal-content border-0 shadow-lg" style={{borderRadius: '16px'}}>
+                              <div className="modal-header border-0 pb-0 pt-4 px-4">
+                                <h5 className="modal-title fw-bold">Edit Account</h5>
+                                <button type="button" className="btn-close" onClick={() => setEditingMapping(null)}></button>
+                              </div>
+                              <div className="modal-body p-4">
+                                  <form onSubmit={updateMapping}>
+                                        <div className="mb-3">
+                                            <label className="form-label small text-muted fw-bold">Owner</label>
+                                            <input name="owner" defaultValue={editingMapping.owner} className="form-control" required />
+                                        </div>
+                                        <div className="mb-3">
+                                            <label className="form-label small text-muted fw-bold">Twitter Usernames</label>
+                                            <input name="twitterUsernames" defaultValue={editingMapping.twitterUsernames.join(', ')} className="form-control" required />
+                                            <div className="form-text small">Comma separated list of handles</div>
+                                        </div>
+                                        <div className="mb-3">
+                                            <label className="form-label small text-muted fw-bold">Bluesky Handle</label>
+                                            <input name="bskyIdentifier" defaultValue={editingMapping.bskyIdentifier} className="form-control" required />
+                                        </div>
+                                        <div className="mb-3">
+                                            <label className="form-label small text-muted fw-bold">New App Password</label>
+                                            <input name="bskyPassword" type="password" className="form-control" placeholder="Leave blank to keep current" />
+                                        </div>
+                                        <div className="mb-4">
+                                            <label className="form-label small text-muted fw-bold">Service URL</label>
+                                            <input name="bskyServiceUrl" defaultValue={editingMapping.bskyServiceUrl} className="form-control" />
+                                        </div>
+                                        <div className="d-grid gap-2">
+                                            <button type="submit" className="btn btn-primary" disabled={loading}>{loading ? 'Saving...' : 'Save Changes'}</button>
+                                            <button type="button" className="btn btn-light" onClick={() => setEditingMapping(null)}>Cancel</button>
+                                        </div>
+                                  </form>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>

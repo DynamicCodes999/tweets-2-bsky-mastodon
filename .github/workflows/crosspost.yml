@@ -1,0 +1,224 @@
+name: Autonomous Cross-Post (X -> Bluesky & Mastodon)
+
+# Runs autonomously on GitHub's runners — no server and no Docker required.
+#
+# Required GitHub Repository Secrets (Settings -> Secrets and variables -> Actions):
+#   TWITTER_AUTH_TOKEN        X/Twitter auth_token cookie
+#   TWITTER_CT0               X/Twitter ct0 cookie
+#   TWITTER_TARGET_USERNAME   Comma-separated X username(s) to mirror (without @)
+#
+# Configure Bluesky, Mastodon, or BOTH:
+#   BLUESKY_IDENTIFIER        Bluesky handle (e.g. yourname.bsky.social)
+#   BLUESKY_PASSWORD          Bluesky App Password
+#   BLUESKY_SERVICE_URL       Optional PDS URL (default: https://bsky.social)
+#   MASTODON_INSTANCE_URL     Mastodon instance URL (e.g. https://mastodon.social)
+#   MASTODON_ACCESS_TOKEN     Mastodon OAuth Access Token (write:statuses, write:media)
+#   MASTODON_VISIBILITY       Optional: public | unlisted | private | direct (default: public)
+#
+# For multi-account setups, you can instead set CROSSPOST_MAPPINGS_JSON (JSON array).
+#
+# Optional Repository Variables (Settings -> Secrets and variables -> Actions -> Variables):
+#   CROSSPOST_ENABLED         Set to 'false' to pause scheduled runs without editing the workflow
+#   STATE_STORAGE             'branch' (default, orphan crosspost-state branch) or 'cache'
+#   MIRROR_ONLY_NEW           '1' (default) to skip old tweets on first run; '0' to mirror recent
+
+on:
+  schedule:
+    # Runs autonomously every 15 minutes
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (fetch and compose tweets without posting)'
+        type: boolean
+        default: false
+      backfill_limit:
+        description: 'Optional backfill limit (leave blank for normal scheduled check)'
+        type: string
+        default: ''
+
+concurrency:
+  group: crosspost-autonomous-run
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  crosspost:
+    name: Cross-post new tweets
+    runs-on: ubuntu-latest
+    if: ${{ vars.CROSSPOST_ENABLED != 'false' }}
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check credentials configured
+        id: check_creds
+        env:
+          TWITTER_AUTH_TOKEN: ${{ secrets.TWITTER_AUTH_TOKEN }}
+          TWITTER_CT0: ${{ secrets.TWITTER_CT0 }}
+          TWITTER_TARGET_USERNAME: ${{ secrets.TWITTER_TARGET_USERNAME }}
+          BLUESKY_IDENTIFIER: ${{ secrets.BLUESKY_IDENTIFIER }}
+          BLUESKY_PASSWORD: ${{ secrets.BLUESKY_PASSWORD }}
+          MASTODON_INSTANCE_URL: ${{ secrets.MASTODON_INSTANCE_URL }}
+          MASTODON_ACCESS_TOKEN: ${{ secrets.MASTODON_ACCESS_TOKEN }}
+          CROSSPOST_MAPPINGS_JSON: ${{ secrets.CROSSPOST_MAPPINGS_JSON }}
+        run: |
+          if [ -z "$TWITTER_AUTH_TOKEN" ] || [ -z "$TWITTER_CT0" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "⚠️ Skipping run: set TWITTER_AUTH_TOKEN and TWITTER_CT0 in repository Secrets to activate autonomous cross-posting."
+            exit 0
+          fi
+          has_bsky=false
+          has_masto=false
+          [ -n "$BLUESKY_IDENTIFIER" ] && [ -n "$BLUESKY_PASSWORD" ] && has_bsky=true
+          [ -n "$MASTODON_INSTANCE_URL" ] && [ -n "$MASTODON_ACCESS_TOKEN" ] && has_masto=true
+          if [ -z "$CROSSPOST_MAPPINGS_JSON" ] && { [ -z "$TWITTER_TARGET_USERNAME" ] || { [ "$has_bsky" = false ] && [ "$has_masto" = false ]; }; }; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "⚠️ Skipping run: configure TWITTER_TARGET_USERNAME plus Bluesky and/or Mastodon secrets (or CROSSPOST_MAPPINGS_JSON)."
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Bun
+        if: steps.check_creds.outputs.ready == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun dependencies
+        if: steps.check_creds.outputs.ready == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.bun/install/cache
+            node_modules
+          key: bun-deps-${{ runner.os }}-${{ hashFiles('bun.lock', 'package.json') }}
+          restore-keys: |
+            bun-deps-${{ runner.os }}-
+
+      - name: Install dependencies and build server
+        if: steps.check_creds.outputs.ready == 'true'
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun run build:server
+
+      - name: Restore state from Actions cache (cache storage mode)
+        if: steps.check_creds.outputs.ready == 'true' && vars.STATE_STORAGE == 'cache'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/database.sqlite
+            data/state-meta.json
+          key: crosspost-state-${{ github.run_id }}
+          restore-keys: |
+            crosspost-state-
+
+      - name: Restore state from orphan crosspost-state branch
+        if: steps.check_creds.outputs.ready == 'true' && vars.STATE_STORAGE != 'cache'
+        run: |
+          mkdir -p data
+          if git fetch --depth=1 origin crosspost-state 2>/dev/null; then
+            git checkout FETCH_HEAD -- data/database.sqlite 2>/dev/null || true
+            git checkout FETCH_HEAD -- data/state-meta.json 2>/dev/null || true
+            git reset HEAD data/database.sqlite data/state-meta.json 2>/dev/null || true
+            echo "✅ Restored SQLite state from crosspost-state branch."
+          else
+            echo "ℹ️ No existing crosspost-state branch found; starting fresh."
+          fi
+
+      - name: Run autonomous cross-post cycle
+        if: steps.check_creds.outputs.ready == 'true'
+        env:
+          TWITTER_AUTH_TOKEN: ${{ secrets.TWITTER_AUTH_TOKEN }}
+          TWITTER_CT0: ${{ secrets.TWITTER_CT0 }}
+          TWITTER_BACKUP_AUTH_TOKEN: ${{ secrets.TWITTER_BACKUP_AUTH_TOKEN }}
+          TWITTER_BACKUP_CT0: ${{ secrets.TWITTER_BACKUP_CT0 }}
+          TWITTER_TARGET_USERNAME: ${{ secrets.TWITTER_TARGET_USERNAME }}
+          BLUESKY_IDENTIFIER: ${{ secrets.BLUESKY_IDENTIFIER }}
+          BLUESKY_PASSWORD: ${{ secrets.BLUESKY_PASSWORD }}
+          BLUESKY_SERVICE_URL: ${{ secrets.BLUESKY_SERVICE_URL }}
+          MASTODON_INSTANCE_URL: ${{ secrets.MASTODON_INSTANCE_URL }}
+          MASTODON_ACCESS_TOKEN: ${{ secrets.MASTODON_ACCESS_TOKEN }}
+          MASTODON_HANDLE: ${{ secrets.MASTODON_HANDLE }}
+          MASTODON_VISIBILITY: ${{ secrets.MASTODON_VISIBILITY || vars.MASTODON_VISIBILITY || 'public' }}
+          MASTODON_MAX_CHARS: ${{ vars.MASTODON_MAX_CHARS }}
+          CROSSPOST_MAPPINGS_JSON: ${{ secrets.CROSSPOST_MAPPINGS_JSON }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AI_PROVIDER: ${{ vars.AI_PROVIDER }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
+          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+          MIRROR_ONLY_NEW: ${{ vars.MIRROR_ONLY_NEW || '1' }}
+          MIRROR_RETWEETS: ${{ vars.MIRROR_RETWEETS }}
+          MIRROR_REPLIES: ${{ vars.MIRROR_REPLIES }}
+          SYNC_DELETES: ${{ vars.SYNC_DELETES }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          BACKFILL_LIMIT: ${{ inputs.backfill_limit || '' }}
+        run: |
+          ARGS=("dist/index.js" "--run-once" "--no-web")
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=("--dry-run")
+          fi
+          if [ -n "$BACKFILL_LIMIT" ]; then
+            ARGS+=("--limit" "$BACKFILL_LIMIT")
+          fi
+          bun "${ARGS[@]}"
+
+      - name: Scrub ephemeral secrets before saving state
+        if: always() && steps.check_creds.outputs.ready == 'true'
+        run: |
+          rm -f config.json config.json.bak config.json.tmp .env data/.jwt-secret
+
+      - name: Save state to Actions cache (cache storage mode)
+        if: steps.check_creds.outputs.ready == 'true' && vars.STATE_STORAGE == 'cache' && inputs.dry_run != true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/database.sqlite
+            data/state-meta.json
+          key: crosspost-state-${{ github.run_id }}
+
+      - name: Persist SQLite state to orphan crosspost-state branch
+        if: steps.check_creds.outputs.ready == 'true' && vars.STATE_STORAGE != 'cache' && inputs.dry_run != true
+        run: |
+          if [ ! -f data/database.sqlite ]; then
+            echo "ℹ️ No database.sqlite produced; nothing to persist."
+            exit 0
+          fi
+
+          # Explicitly allowlist ONLY non-secret SQLite history and watermark metadata.
+          # Secrets live strictly in GitHub Secrets and are NEVER written to git.
+          STATE_DIR="$(mktemp -d)"
+          mkdir -p "$STATE_DIR/data"
+          cp data/database.sqlite "$STATE_DIR/data/database.sqlite"
+          [ -f data/state-meta.json ] && cp data/state-meta.json "$STATE_DIR/data/state-meta.json"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git fetch --depth=1 origin crosspost-state 2>/dev/null; then
+            git checkout -B crosspost-state FETCH_HEAD
+          else
+            git checkout --orphan crosspost-state
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          mkdir -p data
+          cp "$STATE_DIR/data/database.sqlite" data/database.sqlite
+          [ -f "$STATE_DIR/data/state-meta.json" ] && cp "$STATE_DIR/data/state-meta.json" data/state-meta.json
+
+          git add -f data/database.sqlite
+          [ -f data/state-meta.json ] && git add -f data/state-meta.json
+
+          if git diff --cached --quiet; then
+            echo "ℹ️ No state changes to persist."
+          else
+            git commit -m "chore(state): update crosspost history [skip ci]"
+            git push origin HEAD:crosspost-state
+            echo "✅ Persisted crosspost state to crosspost-state branch."
+          fi

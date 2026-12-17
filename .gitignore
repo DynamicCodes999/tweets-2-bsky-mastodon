@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.env
+processed_tweets.json
+config.json
+config.json.bak
+config.json.tmp
+processed/
+npm-debug.log
+.DS_Store
+data/
+web/dist/
+
+# Mac Dashboard App
+macos-dashboard/

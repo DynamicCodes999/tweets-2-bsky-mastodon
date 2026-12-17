@@ -1,0 +1,999 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Command } from 'commander';
+import inquirer from 'inquirer';
+import { deletePosts } from './bsky.js';
+import {
+  type AccountMapping,
+  type AppConfig,
+  addMapping,
+  getConfig,
+  isBskyTargetEnabled,
+  isMastodonTargetEnabled,
+  removeMapping,
+  saveConfig,
+  updateConfig,
+  updateMappingById,
+  updateTwitterConfig,
+} from './config-manager.js';
+import { dbService, postQueueService } from './db.js';
+import {
+  type MastodonVisibility,
+  buildMastodonTargetKey,
+  normalizeMastodonInstanceUrl,
+  verifyMastodonCredentials,
+} from './mastodon.js';
+import {
+  applyProfileMirrorSyncState,
+  ensureBlueskyBotSelfLabel,
+  fetchTwitterMirrorProfile,
+  syncBlueskyProfileFromTwitter,
+  validateBlueskyCredentials,
+} from './profile-mirror.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.join(__dirname, '..');
+
+const normalizeHandle = (value: string) => value.trim().replace(/^@/, '').toLowerCase();
+
+const parsePositiveInt = (value: string, defaultValue: number): number => {
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return defaultValue;
+  }
+  return parsed;
+};
+
+const findMappingByRef = (config: AppConfig, ref: string): AccountMapping | undefined => {
+  const needle = normalizeHandle(ref);
+  return config.mappings.find(
+    (mapping) =>
+      mapping.id === ref ||
+      normalizeHandle(mapping.bskyIdentifier) === needle ||
+      mapping.twitterUsernames.some((username) => normalizeHandle(username) === needle),
+  );
+};
+
+const selectMapping = async (message: string): Promise<AccountMapping | null> => {
+  const config = getConfig();
+  if (config.mappings.length === 0) {
+    console.log('No mappings found.');
+    return null;
+  }
+
+  const { id } = await inquirer.prompt([
+    {
+      type: 'list',
+      name: 'id',
+      message,
+      choices: config.mappings.map((mapping) => ({
+        name: `${mapping.owner || 'System'}: ${mapping.twitterUsernames.join(', ')} -> ${mapping.bskyIdentifier}`,
+        value: mapping.id,
+      })),
+    },
+  ]);
+
+  return config.mappings.find((mapping) => mapping.id === id) ?? null;
+};
+
+const spawnAndWait = async (command: string, args: string[], cwd: string): Promise<void> =>
+  new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd,
+      stdio: 'inherit',
+      env: process.env,
+    });
+
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      if (code === 0) {
+        resolve();
+        return;
+      }
+      reject(new Error(`Process exited with code ${code}`));
+    });
+  });
+
+const runCoreCommand = async (args: string[]): Promise<void> => {
+  const distEntry = path.join(ROOT_DIR, 'dist', 'index.js');
+  if (fs.existsSync(distEntry)) {
+    await spawnAndWait(process.execPath, [distEntry, ...args], ROOT_DIR);
+    return;
+  }
+
+  const sourceEntry = path.join(ROOT_DIR, 'src', 'index.ts');
+  if (fs.existsSync(sourceEntry)) {
+    await spawnAndWait(process.execPath, [sourceEntry, ...args], ROOT_DIR);
+    return;
+  }
+
+  throw new Error('Could not find dist/index.js or source runtime entry. Run bun run build first.');
+};
+
+const ensureMapping = async (mappingRef?: string): Promise<AccountMapping | null> => {
+  const config = getConfig();
+  if (config.mappings.length === 0) {
+    console.log('No mappings found.');
+    return null;
+  }
+
+  if (mappingRef) {
+    const mapping = findMappingByRef(config, mappingRef);
+    if (!mapping) {
+      console.log(`No mapping found for '${mappingRef}'.`);
+      return null;
+    }
+    return mapping;
+  }
+
+  return selectMapping('Select a mapping:');
+};
+
+const exportConfig = (outputFile: string) => {
+  const config = getConfig();
+  const { users, ...cleanConfig } = config;
+  const outputPath = path.resolve(outputFile);
+  fs.writeFileSync(outputPath, JSON.stringify(cleanConfig, null, 2));
+  console.log(`Exported config to ${outputPath}.`);
+};
+
+const importConfig = (inputFile: string) => {
+  const inputPath = path.resolve(inputFile);
+  if (!fs.existsSync(inputPath)) {
+    throw new Error(`File not found: ${inputPath}`);
+  }
+
+  const parsed = JSON.parse(fs.readFileSync(inputPath, 'utf8'));
+  if (!parsed.mappings || !Array.isArray(parsed.mappings)) {
+    throw new Error('Invalid config format: missing mappings array.');
+  }
+
+  const currentConfig = getConfig();
+  const nextConfig: AppConfig = {
+    ...currentConfig,
+    mappings: parsed.mappings,
+    groups: Array.isArray(parsed.groups) ? parsed.groups : currentConfig.groups,
+    twitter: parsed.twitter || currentConfig.twitter,
+    ai: parsed.ai || currentConfig.ai,
+    checkIntervalMinutes: parsed.checkIntervalMinutes || currentConfig.checkIntervalMinutes,
+  };
+
+  saveConfig(nextConfig);
+  console.log('Config imported successfully. Existing users were preserved.');
+};
+
+const program = new Command();
+
+program.name('tweets-2-bsky-cli').description('CLI for full Tweets -> Bluesky dashboard workflows').version('2.1.0');
+
+program
+  .command('setup-ai')
+  .description('Configure AI settings for alt text generation')
+  .action(async () => {
+    const config = getConfig();
+    const currentAi = config.ai || { provider: 'gemini' };
+
+    if (!config.ai && config.geminiApiKey) {
+      currentAi.apiKey = config.geminiApiKey;
+    }
+
+    const answers = await inquirer.prompt([
+      {
+        type: 'list',
+        name: 'provider',
+        message: 'Select AI Provider:',
+        choices: [
+          { name: 'Google Gemini (Default)', value: 'gemini' },
+          { name: 'OpenAI / OpenRouter', value: 'openai' },
+          { name: 'Anthropic (Claude)', value: 'anthropic' },
+          { name: 'Custom (OpenAI Compatible)', value: 'custom' },
+        ],
+        default: currentAi.provider,
+      },
+      {
+        type: 'input',
+        name: 'apiKey',
+        message: 'Enter API Key (optional for some custom providers):',
+        default: currentAi.apiKey,
+      },
+      {
+        type: 'input',
+        name: 'model',
+        message: 'Enter Model ID (optional, leave empty for default):',
+        default: currentAi.model,
+      },
+      {
+        type: 'input',
+        name: 'baseUrl',
+        message: 'Enter Base URL (optional):',
+        default: currentAi.baseUrl,
+        when: (answers) => ['openai', 'anthropic', 'custom'].includes(answers.provider),
+      },
+    ]);
+
+    // Re-read before writing: the prompts above can sit open for minutes while
+    // the daemon keeps saving its own state to the same file.
+    updateConfig((fresh) => {
+      fresh.ai = {
+        provider: answers.provider,
+        apiKey: answers.apiKey,
+        model: answers.model || undefined,
+        baseUrl: answers.baseUrl || undefined,
+      };
+      fresh.geminiApiKey = undefined; // legacy field; dropped from config.json on save
+    });
+    console.log('AI configuration updated.');
+  });
+
+program
+  .command('setup-twitter')
+  .description('Setup Twitter auth cookies (primary + backup)')
+  .action(async () => {
+    const config = getConfig();
+    const answers = await inquirer.prompt([
+      {
+        type: 'input',
+        name: 'authToken',
+        message: 'Primary Twitter auth_token:',
+        default: config.twitter.authToken,
+      },
+      {
+        type: 'input',
+        name: 'ct0',
+        message: 'Primary Twitter ct0:',
+        default: config.twitter.ct0,
+      },
+      {
+        type: 'input',
+        name: 'backupAuthToken',
+        message: 'Backup Twitter auth_token (optional):',
+        default: config.twitter.backupAuthToken,
+      },
+      {
+        type: 'input',
+        name: 'backupCt0',
+        message: 'Backup Twitter ct0 (optional):',
+        default: config.twitter.backupCt0,
+      },
+    ]);
+
+    updateTwitterConfig(answers);
+    console.log('Twitter credentials updated.');
+  });
+
+program
+  .command('add-mapping')
+  .description('Add a new X/Twitter -> Bluesky &/or Mastodon mapping with guided onboarding')
+  .action(async () => {
+    const config = getConfig();
+    const ownerDefault =
+      config.users.find((user) => user.role === 'admin')?.username || config.users[0]?.username || '';
+
+    const answers = await inquirer.prompt([
+      {
+        type: 'input',
+        name: 'twitterUsernames',
+        message: 'Twitter/X username(s) to watch (comma separated, without @):',
+      },
+      {
+        type: 'list',
+        name: 'targetMode',
+        message: 'Cross-post destination(s):',
+        choices: [
+          { name: 'Both Bluesky and Mastodon', value: 'both' },
+          { name: 'Bluesky only', value: 'bluesky' },
+          { name: 'Mastodon only', value: 'mastodon' },
+        ],
+        default: 'both',
+      },
+    ]);
+
+    const usernames = String(answers.twitterUsernames || '')
+      .split(',')
+      .map((username: string) => normalizeHandle(username))
+      .filter((username: string) => username.length > 0);
+
+    if (usernames.length === 0) {
+      console.log('Please provide at least one Twitter username.');
+      return;
+    }
+
+    const wantBsky = answers.targetMode === 'both' || answers.targetMode === 'bluesky';
+    const wantMastodon = answers.targetMode === 'both' || answers.targetMode === 'mastodon';
+
+    let bskyIdentifier = '';
+    let bskyPassword = '';
+    let bskyServiceUrl = 'https://bsky.social';
+
+    if (wantBsky) {
+      const bskyAnswers = await inquirer.prompt([
+        {
+          type: 'input',
+          name: 'bskyIdentifier',
+          message: 'Bluesky identifier (handle or email):',
+        },
+        {
+          type: 'password',
+          name: 'bskyPassword',
+          message: 'Bluesky app password:',
+        },
+        {
+          type: 'input',
+          name: 'bskyServiceUrl',
+          message: 'Bluesky service URL:',
+          default: 'https://bsky.social',
+        },
+      ]);
+
+      try {
+        const validation = await validateBlueskyCredentials({
+          bskyIdentifier: bskyAnswers.bskyIdentifier,
+          bskyPassword: bskyAnswers.bskyPassword,
+          bskyServiceUrl: bskyAnswers.bskyServiceUrl,
+        });
+        console.log(`Authenticated Bluesky as @${validation.handle} on ${validation.serviceUrl}.`);
+        bskyIdentifier = bskyAnswers.bskyIdentifier;
+        bskyPassword = bskyAnswers.bskyPassword;
+        bskyServiceUrl = bskyAnswers.bskyServiceUrl;
+      } catch (error) {
+        console.log(`Bluesky credential validation failed: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+    }
+
+    let mastodonInstanceUrl: string | undefined;
+    let mastodonAccessToken: string | undefined;
+    let mastodonHandle: string | undefined;
+    let mastodonVisibility: MastodonVisibility | undefined;
+
+    if (wantMastodon) {
+      const mastoAnswers = await inquirer.prompt([
+        {
+          type: 'input',
+          name: 'mastodonInstanceUrl',
+          message: 'Mastodon instance URL (e.g. https://mastodon.social):',
+        },
+        {
+          type: 'password',
+          name: 'mastodonAccessToken',
+          message: 'Mastodon access token (Settings -> Development -> New application):',
+        },
+        {
+          type: 'list',
+          name: 'mastodonVisibility',
+          message: 'Default Mastodon post visibility:',
+          choices: ['public', 'unlisted', 'private', 'direct'],
+          default: 'public',
+        },
+      ]);
+
+      const normalizedUrl = normalizeMastodonInstanceUrl(mastoAnswers.mastodonInstanceUrl);
+      if (!normalizedUrl || !mastoAnswers.mastodonAccessToken?.trim()) {
+        console.log('Valid Mastodon instance URL and access token are required.');
+        return;
+      }
+
+      try {
+        const verified = await verifyMastodonCredentials({
+          instanceUrl: normalizedUrl,
+          accessToken: mastoAnswers.mastodonAccessToken.trim(),
+        });
+        console.log(`Authenticated Mastodon as ${verified.handle}.`);
+        mastodonInstanceUrl = verified.instanceUrl;
+        mastodonAccessToken = mastoAnswers.mastodonAccessToken.trim();
+        mastodonHandle = verified.handle;
+        mastodonVisibility = mastoAnswers.mastodonVisibility as MastodonVisibility;
+      } catch (error) {
+        console.log(`Mastodon credential validation failed: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+    }
+
+    const metadataAnswers = await inquirer.prompt([
+      {
+        type: 'input',
+        name: 'owner',
+        message: 'Owner name (optional):',
+        default: ownerDefault,
+      },
+      {
+        type: 'input',
+        name: 'groupName',
+        message: 'Group/folder name (optional):',
+      },
+      {
+        type: 'input',
+        name: 'groupEmoji',
+        message: 'Group emoji icon (optional):',
+      },
+      {
+        type: 'list',
+        name: 'mirrorSourceUsername',
+        message: 'Use which Twitter source for profile mirror metadata?',
+        choices: usernames.map((username) => ({
+          name: `@${username}`,
+          value: username,
+        })),
+        default: usernames[0],
+      },
+    ]);
+
+    const resolvedIdentifier =
+      bskyIdentifier ||
+      (mastodonInstanceUrl ? buildMastodonTargetKey(mastodonInstanceUrl, mastodonHandle || usernames[0]) : '');
+
+    addMapping({
+      owner: metadataAnswers.owner,
+      twitterUsernames: usernames,
+      bskyIdentifier: resolvedIdentifier,
+      bskyPassword,
+      bskyServiceUrl,
+      bskyEnabled: wantBsky,
+      mastodonInstanceUrl,
+      mastodonAccessToken,
+      mastodonHandle,
+      mastodonEnabled: wantMastodon,
+      mastodonVisibility,
+      groupName: metadataAnswers.groupName?.trim() || undefined,
+      groupEmoji: metadataAnswers.groupEmoji?.trim() || undefined,
+      profileSyncSourceUsername: normalizeHandle(metadataAnswers.mirrorSourceUsername || usernames[0] || ''),
+    });
+
+    if (!wantBsky) {
+      console.log(`Mapping added successfully for Mastodon (${mastodonHandle || mastodonInstanceUrl}).`);
+      return;
+    }
+
+    const latestConfig = getConfig();
+    const createdMapping = [...latestConfig.mappings]
+      .reverse()
+      .find(
+        (mapping) =>
+          normalizeHandle(mapping.bskyIdentifier) === normalizeHandle(bskyIdentifier) &&
+          normalizeHandle(mapping.bskyServiceUrl || 'https://bsky.social') ===
+            normalizeHandle(bskyServiceUrl || 'https://bsky.social') &&
+          mapping.twitterUsernames.length === usernames.length &&
+          mapping.twitterUsernames.every(
+            (username, index) => normalizeHandle(username) === normalizeHandle(usernames[index] || ''),
+          ),
+      );
+
+    if (!createdMapping) {
+      console.log('Mapping added, but could not locate it for automatic profile sync.');
+      return;
+    }
+
+    try {
+      const botLabelResult = await ensureBlueskyBotSelfLabel({
+        bskyIdentifier: createdMapping.bskyIdentifier,
+        bskyPassword: createdMapping.bskyPassword,
+        bskyServiceUrl: createdMapping.bskyServiceUrl,
+      });
+      const labeledConfig = getConfig();
+      const labeledIndex = labeledConfig.mappings.findIndex((entry) => entry.id === createdMapping.id);
+      if (labeledIndex !== -1) {
+        const current = labeledConfig.mappings[labeledIndex];
+        if (current && !current.hasBotLabel) {
+          current.hasBotLabel = true;
+          saveConfig(labeledConfig);
+        }
+      }
+      if (botLabelResult.updated) {
+        console.log('Applied Bluesky bot self-label.');
+      } else {
+        console.log('Bluesky bot self-label already present.');
+      }
+    } catch (error) {
+      console.log(
+        `Warning: failed to apply Bluesky bot self-label automatically: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+
+    try {
+      const syncResult = await syncBlueskyProfileFromTwitter({
+        twitterUsername: metadataAnswers.mirrorSourceUsername,
+        bskyIdentifier: createdMapping.bskyIdentifier,
+        bskyPassword: createdMapping.bskyPassword,
+        bskyServiceUrl: createdMapping.bskyServiceUrl,
+        previousSync: {
+          sourceUsername: createdMapping.profileSyncSourceUsername,
+          mirroredDisplayName: createdMapping.lastMirroredDisplayName,
+          mirroredDescription: createdMapping.lastMirroredDescription,
+          avatarUrl: createdMapping.lastMirroredAvatarUrl,
+          bannerUrl: createdMapping.lastMirroredBannerUrl,
+        },
+      });
+
+      const syncedConfig = getConfig();
+      const syncedIndex = syncedConfig.mappings.findIndex((entry) => entry.id === createdMapping.id);
+      if (syncedIndex !== -1) {
+        const current = syncedConfig.mappings[syncedIndex];
+        if (current) {
+          syncedConfig.mappings[syncedIndex] = applyProfileMirrorSyncState(
+            current,
+            metadataAnswers.mirrorSourceUsername,
+            syncResult,
+          );
+          saveConfig(syncedConfig);
+        }
+      }
+
+      console.log('Mapping added successfully. Bluesky profile mirror sync completed.');
+      if (syncResult.skipped) {
+        console.log('No profile updates were required (Twitter profile is unchanged).');
+      }
+      if (syncResult.warnings.length > 0) {
+        console.log('Profile sync warnings:');
+        for (const warning of syncResult.warnings) {
+          console.log(`  - ${warning}`);
+        }
+      }
+    } catch (error) {
+      console.log('Mapping added successfully, but automatic profile sync failed.');
+      console.log(`Reason: ${error instanceof Error ? error.message : String(error)}`);
+      console.log('Run `bun run cli -- sync-profile` later to retry.');
+    }
+  });
+
+program
+  .command('sync-profile [mapping]')
+  .description('Sync Bluesky profile from a mapped Twitter source')
+  .option('-s, --source <username>', 'Twitter source username to mirror from')
+  .action(async (mappingRef?: string, options?: { source?: string }) => {
+    const mapping = await ensureMapping(mappingRef);
+    if (!mapping) return;
+
+    const availableSources = mapping.twitterUsernames.map(normalizeHandle).filter((username) => username.length > 0);
+    const requestedSource = options?.source ? normalizeHandle(options.source) : '';
+    if (requestedSource && !availableSources.includes(requestedSource)) {
+      console.log(`@${requestedSource} is not part of the selected mapping.`);
+      return;
+    }
+
+    const storedSource = normalizeHandle(mapping.profileSyncSourceUsername || '');
+    const sourceTwitterUsername =
+      requestedSource ||
+      (storedSource && availableSources.includes(storedSource) ? storedSource : '') ||
+      availableSources[0] ||
+      '';
+
+    if (!sourceTwitterUsername) {
+      console.log('Mapping has no Twitter source usernames.');
+      return;
+    }
+
+    try {
+      const result = await syncBlueskyProfileFromTwitter({
+        twitterUsername: sourceTwitterUsername,
+        bskyIdentifier: mapping.bskyIdentifier,
+        bskyPassword: mapping.bskyPassword,
+        bskyServiceUrl: mapping.bskyServiceUrl,
+        previousSync: {
+          sourceUsername: mapping.profileSyncSourceUsername,
+          mirroredDisplayName: mapping.lastMirroredDisplayName,
+          mirroredDescription: mapping.lastMirroredDescription,
+          avatarUrl: mapping.lastMirroredAvatarUrl,
+          bannerUrl: mapping.lastMirroredBannerUrl,
+        },
+      });
+
+      const config = getConfig();
+      const index = config.mappings.findIndex((entry) => entry.id === mapping.id);
+      if (index !== -1) {
+        const current = config.mappings[index];
+        if (current) {
+          config.mappings[index] = applyProfileMirrorSyncState(current, sourceTwitterUsername, result);
+          saveConfig(config);
+        }
+      }
+
+      console.log(`Profile sync completed for ${mapping.bskyIdentifier} from @${result.twitterProfile.username}.`);
+      if (result.skipped) {
+        console.log('No profile updates needed (Twitter profile is unchanged).');
+      }
+      if (result.warnings.length > 0) {
+        console.log('Warnings:');
+        for (const warning of result.warnings) {
+          console.log(`  - ${warning}`);
+        }
+      }
+    } catch (error) {
+      console.log(`Profile sync failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
+
+program
+  .command('edit-mapping [mapping]')
+  .description('Edit a mapping by id/handle/twitter username')
+  .action(async (mappingRef?: string) => {
+    const mapping = await ensureMapping(mappingRef);
+    if (!mapping) return;
+
+    const answers = await inquirer.prompt([
+      {
+        type: 'input',
+        name: 'owner',
+        message: 'Owner:',
+        default: mapping.owner || '',
+      },
+      {
+        type: 'input',
+        name: 'twitterUsernames',
+        message: 'Twitter username(s) (comma separated):',
+        default: mapping.twitterUsernames.join(', '),
+      },
+      {
+        type: 'input',
+        name: 'bskyIdentifier',
+        message: 'Bluesky identifier:',
+        default: mapping.bskyIdentifier,
+      },
+      {
+        type: 'password',
+        name: 'bskyPassword',
+        message: 'Bluesky app password (leave empty to keep current):',
+      },
+      {
+        type: 'input',
+        name: 'bskyServiceUrl',
+        message: 'Bluesky service URL:',
+        default: mapping.bskyServiceUrl || 'https://bsky.social',
+      },
+      {
+        type: 'input',
+        name: 'groupName',
+        message: 'Group/folder name (optional):',
+        default: mapping.groupName || '',
+      },
+      {
+        type: 'input',
+        name: 'groupEmoji',
+        message: 'Group emoji icon (optional):',
+        default: mapping.groupEmoji || '',
+      },
+    ]);
+
+    const usernames = answers.twitterUsernames
+      .split(',')
+      .map((username: string) => username.trim())
+      .map((username: string) => normalizeHandle(username))
+      .filter((username: string) => username.length > 0);
+
+    if (usernames.length === 0) {
+      console.log('Please provide at least one Twitter username.');
+      return;
+    }
+
+    let profileSyncSourceUsername = normalizeHandle(mapping.profileSyncSourceUsername || '');
+    if (usernames.length === 1) {
+      profileSyncSourceUsername = usernames[0] || '';
+    } else {
+      const currentSource = usernames.includes(profileSyncSourceUsername)
+        ? profileSyncSourceUsername
+        : usernames[0] || '';
+      const sourceAnswer = await inquirer.prompt([
+        {
+          type: 'list',
+          name: 'profileSyncSourceUsername',
+          message: 'Use which Twitter source for profile syncing?',
+          choices: usernames.map((username: string) => ({
+            name: `@${username}`,
+            value: username,
+          })),
+          default: currentSource,
+        },
+      ]);
+      profileSyncSourceUsername = normalizeHandle(String(sourceAnswer.profileSyncSourceUsername || ''));
+    }
+
+    const nextIdentifier = String(answers.bskyIdentifier || '')
+      .trim()
+      .toLowerCase();
+    if (nextIdentifier && nextIdentifier !== mapping.bskyIdentifier.toLowerCase()) {
+      // Same account under a new handle: history must follow, or the next
+      // sweep re-posts the latest tweets. Say so, since a different account
+      // should start fresh instead.
+      const { sameAccount } = await inquirer.prompt([
+        {
+          type: 'confirm',
+          name: 'sameAccount',
+          message: `Is ${nextIdentifier} the same Bluesky account as ${mapping.bskyIdentifier} (just a new handle)?`,
+          default: true,
+        },
+      ]);
+      if (sameAccount) {
+        const moved = dbService.migrateBskyIdentifier(mapping.bskyIdentifier, nextIdentifier);
+        console.log(
+          `Moved ${moved.history} history record(s) and ${moved.queue} queued tweet(s) to ${nextIdentifier}.`,
+        );
+      }
+    }
+
+    // Patch a fresh read: the prompts above can take minutes.
+    const updated = updateMappingById(mapping.id, (entry) => {
+      entry.owner = answers.owner;
+      entry.twitterUsernames = usernames;
+      entry.bskyIdentifier = nextIdentifier || entry.bskyIdentifier;
+      entry.bskyServiceUrl = answers.bskyServiceUrl;
+      entry.groupName = answers.groupName?.trim() || undefined;
+      entry.groupEmoji = answers.groupEmoji?.trim() || undefined;
+      entry.profileSyncSourceUsername = profileSyncSourceUsername || undefined;
+      if (answers.bskyPassword && answers.bskyPassword.trim().length > 0) {
+        entry.bskyPassword = answers.bskyPassword;
+      }
+    });
+    console.log(updated ? 'Mapping updated successfully.' : 'Mapping no longer exists; nothing was saved.');
+  });
+
+program
+  .command('list')
+  .description('List all mappings')
+  .action(() => {
+    const config = getConfig();
+    if (config.mappings.length === 0) {
+      console.log('No mappings found.');
+      return;
+    }
+
+    console.table(
+      config.mappings.map((mapping) => ({
+        id: mapping.id,
+        owner: mapping.owner || 'System',
+        twitter: mapping.twitterUsernames.join(', '),
+        bluesky: isBskyTargetEnabled(mapping) ? mapping.bskyIdentifier : '--',
+        mastodon: isMastodonTargetEnabled(mapping)
+          ? mapping.mastodonHandle || mapping.mastodonInstanceUrl || 'enabled'
+          : '--',
+        group: `${mapping.groupEmoji || '📁'} ${mapping.groupName || 'Ungrouped'}`,
+        enabled: mapping.enabled,
+      })),
+    );
+  });
+
+program
+  .command('remove [mapping]')
+  .description('Remove a mapping by id/handle/twitter username')
+  .action(async (mappingRef?: string) => {
+    const mapping = await ensureMapping(mappingRef);
+    if (!mapping) return;
+
+    const { confirmed } = await inquirer.prompt([
+      {
+        type: 'confirm',
+        name: 'confirmed',
+        message: `Remove mapping ${mapping.twitterUsernames.join(', ')} -> ${mapping.bskyIdentifier}?`,
+        default: false,
+      },
+    ]);
+
+    if (!confirmed) {
+      console.log('Cancelled.');
+      return;
+    }
+
+    removeMapping(mapping.id);
+    console.log('Mapping removed.');
+  });
+
+program
+  .command('import-history [mapping]')
+  .description('Import history immediately for one mapping')
+  .option('-l, --limit <number>', 'Tweet limit', '15')
+  .option('--dry-run', 'Do not post to Bluesky', false)
+  .option('--web', 'Keep web server enabled during import', false)
+  .action(async (mappingRef: string | undefined, options) => {
+    const mapping = await ensureMapping(mappingRef);
+    if (!mapping) return;
+
+    let username = mapping.twitterUsernames[0] ?? '';
+    if (!username) {
+      console.log('Mapping has no Twitter usernames.');
+      return;
+    }
+
+    if (mapping.twitterUsernames.length > 1) {
+      const answer = await inquirer.prompt([
+        {
+          type: 'list',
+          name: 'username',
+          message: 'Select Twitter username to import:',
+          choices: mapping.twitterUsernames,
+          default: username,
+        },
+      ]);
+      username = String(answer.username || '').trim();
+    }
+
+    const args: string[] = [
+      '--import-history',
+      '--username',
+      username,
+      '--limit',
+      String(parsePositiveInt(options.limit, 15)),
+    ];
+    if (options.dryRun) args.push('--dry-run');
+    if (!options.web) args.push('--no-web');
+
+    await runCoreCommand(args);
+  });
+
+program
+  .command('set-interval <minutes>')
+  .description('Set scheduler interval in minutes')
+  .action((minutes) => {
+    const parsed = parsePositiveInt(minutes, 5);
+    const config = getConfig();
+    config.checkIntervalMinutes = parsed;
+    saveConfig(config);
+    console.log(`Interval set to ${parsed} minutes.`);
+  });
+
+program
+  .command('run-now')
+  .description('Run one sync cycle now (ideal for cronjobs)')
+  .option('--dry-run', 'Fetch but do not post', false)
+  .option('--web', 'Keep web server enabled during this run', false)
+  .action(async (options) => {
+    const args = ['--run-once'];
+    if (options.dryRun) args.push('--dry-run');
+    if (!options.web) args.push('--no-web');
+    await runCoreCommand(args);
+  });
+
+program
+  .command('backfill [mapping]')
+  .description('Run backfill now for one mapping (id/handle/twitter username)')
+  .option('-l, --limit <number>', 'Tweet limit', '15')
+  .option('--dry-run', 'Fetch but do not post', false)
+  .option('--web', 'Keep web server enabled during this run', false)
+  .action(async (mappingRef: string | undefined, options) => {
+    const mapping = await ensureMapping(mappingRef);
+    if (!mapping) return;
+
+    const args = [
+      '--run-once',
+      '--backfill-mapping',
+      mapping.id,
+      '--backfill-limit',
+      String(parsePositiveInt(options.limit, 15)),
+    ];
+    if (options.dryRun) args.push('--dry-run');
+    if (!options.web) args.push('--no-web');
+
+    await runCoreCommand(args);
+  });
+
+program
+  .command('clear-cache [mapping]')
+  .description('Clear cached tweet history for a mapping')
+  .action(async (mappingRef?: string) => {
+    const mapping = await ensureMapping(mappingRef);
+    if (!mapping) return;
+
+    // Only this mapping's history: another mapping mirroring the same source
+    // would otherwise lose its history too and re-post its recent tweets.
+    dbService.deleteTweetsForMapping(mapping.bskyIdentifier, mapping.twitterUsernames);
+
+    console.log(`Cache cleared for ${mapping.twitterUsernames.join(', ')}.`);
+  });
+
+program
+  .command('delete-all-posts [mapping]')
+  .description('Delete all posts on mapped Bluesky account and clear local cache')
+  .action(async (mappingRef?: string) => {
+    const mapping = await ensureMapping(mappingRef);
+    if (!mapping) return;
+
+    const { confirmed } = await inquirer.prompt([
+      {
+        type: 'confirm',
+        name: 'confirmed',
+        message: `Delete ALL posts for ${mapping.bskyIdentifier}? This cannot be undone.`,
+        default: false,
+      },
+    ]);
+
+    if (!confirmed) {
+      console.log('Cancelled.');
+      return;
+    }
+
+    const { typed } = await inquirer.prompt([
+      {
+        type: 'input',
+        name: 'typed',
+        message: 'Type DELETE to confirm:',
+      },
+    ]);
+
+    if (typed !== 'DELETE') {
+      console.log('Confirmation failed. Aborting.');
+      return;
+    }
+
+    // History is kept (marked deleted) and checks restart from now, so the
+    // next sweep does not re-post the latest tweets.
+    const { deleted, failed } = await deletePosts(mapping.id, 'all');
+    if (failed > 0) {
+      console.log(
+        `Deleted ${deleted} posts for ${mapping.bskyIdentifier}, but ${failed} could not be deleted. Run this again to retry them.`,
+      );
+      return;
+    }
+    console.log(
+      `Deleted ${deleted} posts for ${mapping.bskyIdentifier}. Only tweets posted from now on will be mirrored.`,
+    );
+  });
+
+program
+  .command('recent-activity')
+  .description('Show recent processed tweets')
+  .option('-l, --limit <number>', 'Number of rows', '20')
+  .action((options) => {
+    const limit = parsePositiveInt(options.limit, 20);
+    const rows = dbService.getRecentProcessedTweets(limit);
+
+    if (rows.length === 0) {
+      console.log('No recent activity found.');
+      return;
+    }
+
+    console.table(
+      rows.map((row) => ({
+        time: row.created_at,
+        twitter: row.twitter_username,
+        bsky: row.bsky_identifier,
+        status: row.status,
+        text: row.tweet_text ? row.tweet_text.slice(0, 80) : row.twitter_id,
+      })),
+    );
+  });
+
+program
+  .command('config-export [file]')
+  .description('Export dashboard config (without users/password hashes)')
+  .action((file = 'tweets-2-bsky-config.json') => {
+    exportConfig(file);
+  });
+
+program
+  .command('config-import <file>')
+  .description('Import dashboard config (preserves existing users)')
+  .action((file) => {
+    importConfig(file);
+  });
+
+program
+  .command('status')
+  .description('Show local CLI status summary')
+  .action(() => {
+    const config = getConfig();
+    const recent = dbService.getRecentProcessedTweets(5);
+
+    console.log('Tweets-2-Bsky status');
+    console.log('--------------------');
+    console.log(`Mappings: ${config.mappings.length}`);
+    console.log(`Enabled mappings: ${config.mappings.filter((mapping) => mapping.enabled).length}`);
+    console.log(`Check interval: ${config.checkIntervalMinutes} minute(s)`);
+    console.log(`Twitter configured: ${Boolean(config.twitter.authToken && config.twitter.ct0)}`);
+    console.log(`AI provider: ${config.ai?.provider || 'gemini (default)'}`);
+    console.log(`Recent processed tweets: ${recent.length > 0 ? recent.length : 0}`);
+
+    const queue = postQueueService.getCounts();
+    console.log(`Post queue: ${queue.pending} pending, ${queue.processing} posting, ${queue.failed} failed`);
+
+    if (recent.length > 0) {
+      const last = recent[0];
+      console.log(`Latest activity: ${last?.created_at || 'unknown'} (${last?.status || 'unknown'})`);
+    }
+  });
+
+program.parseAsync().catch((error) => {
+  console.error(error instanceof Error ? error.message : error);
+  process.exit(1);
+});

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <style>
+    .ink { fill: #1f2a44; stroke: #1f2a44; }
+    .ring { stroke: #2747b8; }
+    @media (prefers-color-scheme: dark) {
+      .ink { fill: #e8edf5; stroke: #e8edf5; }
+      .ring { stroke: #8fb0f0; }
+    }
+  </style>
+  <rect class="ink" x="2" y="8" width="8" height="8" rx="2.2" stroke-width="0" />
+  <path class="ink" d="M10.5 12h3" stroke-width="1.8" stroke-linecap="round" />
+  <circle class="ring" cx="17.6" cy="12" r="3.7" fill="none" stroke-width="2.2" />
+</svg>
