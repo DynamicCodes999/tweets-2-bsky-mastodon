@@ -130,7 +130,13 @@ function resolveJwtSecret(): string {
   return generated;
 }
 
-const JWT_SECRET = resolveJwtSecret();
+let cachedJwtSecret: string | null = null;
+function getJwtSecret(): string {
+  if (!cachedJwtSecret) {
+    cachedJwtSecret = resolveJwtSecret();
+  }
+  return cachedJwtSecret;
+}
 
 interface CacheEntry<T> {
   value: T;
@@ -1162,7 +1168,7 @@ const issueTokenForUser = (user: WebUser): string =>
       email: user.email,
       username: user.username,
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { expiresIn: JWT_EXPIRES_IN },
   );
 
@@ -1570,7 +1576,7 @@ const authenticateToken = (req: any, res: any, next: any) => {
   }
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
+    const decoded = jwt.verify(token, getJwtSecret());
     if (!decoded || typeof decoded !== 'object') {
       res.sendStatus(403);
       return;

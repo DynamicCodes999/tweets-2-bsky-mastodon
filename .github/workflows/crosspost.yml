@@ -1,31 +1,14 @@
 name: Autonomous Cross-Post (X -> Bluesky & Mastodon)
 
-# Runs autonomously on GitHub's runners — no server and no Docker required.
-#
-# Required GitHub Repository Secrets (Settings -> Secrets and variables -> Actions):
-#   TWITTER_AUTH_TOKEN        X/Twitter auth_token cookie
-#   TWITTER_CT0               X/Twitter ct0 cookie
-#   TWITTER_TARGET_USERNAME   Comma-separated X username(s) to mirror (without @)
-#
-# Configure Bluesky, Mastodon, or BOTH:
-#   BLUESKY_IDENTIFIER        Bluesky handle (e.g. yourname.bsky.social)
-#   BLUESKY_PASSWORD          Bluesky App Password
-#   BLUESKY_SERVICE_URL       Optional PDS URL (default: https://bsky.social)
-#   MASTODON_INSTANCE_URL     Mastodon instance URL (e.g. https://mastodon.social)
-#   MASTODON_ACCESS_TOKEN     Mastodon OAuth Access Token (write:statuses, write:media)
-#   MASTODON_VISIBILITY       Optional: public | unlisted | private | direct (default: public)
-#
-# For multi-account setups, you can instead set CROSSPOST_MAPPINGS_JSON (JSON array).
-#
-# Optional Repository Variables (Settings -> Secrets and variables -> Actions -> Variables):
-#   CROSSPOST_ENABLED         Set to 'false' to pause scheduled runs without editing the workflow
-#   STATE_STORAGE             'branch' (default, orphan crosspost-state branch) or 'cache'
-#   MIRROR_ONLY_NEW           '1' (default) to skip old tweets on first run; '0' to mirror recent
+# Runs natively on Bun (no Docker, no server, no tsc compile step).
+# Configure credentials in Settings -> Secrets and variables -> Actions.
+# Optional Variables: CROSSPOST_ENABLED, STATE_STORAGE (branch|cache),
+# MIRROR_ONLY_NEW (1|0), SKIP_PROFILE_SYNC (1|0), EVENT_LOG_LEVEL (warn|info|debug).
 
 on:
   schedule:
-    # Runs autonomously every 15 minutes
-    - cron: '*/15 * * * *'
+    # Off-peak minutes every 15m to avoid :00/:15/:30/:45 GitHub cron congestion
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -49,7 +32,7 @@ jobs:
     name: Cross-post new tweets
     runs-on: ubuntu-latest
     if: ${{ vars.CROSSPOST_ENABLED != 'false' }}
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -101,13 +84,14 @@ jobs:
           restore-keys: |
             bun-deps-${{ runner.os }}-
 
-      - name: Install dependencies and build server
+      - name: Install dependencies
         if: steps.check_creds.outputs.ready == 'true'
         run: |
-          bun install --frozen-lockfile || bun install
-          bun run build:server
+          if [ ! -d node_modules/@atproto/api ]; then
+            bun install --frozen-lockfile || bun install
+          fi
 
-      - name: Restore state from Actions cache (cache storage mode)
+      - name: Restore state (cache mode)
         if: steps.check_creds.outputs.ready == 'true' && vars.STATE_STORAGE == 'cache'
         uses: actions/cache/restore@v4
         with:
@@ -118,15 +102,14 @@ jobs:
           restore-keys: |
             crosspost-state-
 
-      - name: Restore state from orphan crosspost-state branch
+      - name: Restore state (branch mode)
         if: steps.check_creds.outputs.ready == 'true' && vars.STATE_STORAGE != 'cache'
         run: |
           mkdir -p data
           if git fetch --depth=1 origin crosspost-state 2>/dev/null; then
-            git checkout FETCH_HEAD -- data/database.sqlite 2>/dev/null || true
-            git checkout FETCH_HEAD -- data/state-meta.json 2>/dev/null || true
+            git checkout FETCH_HEAD -- data/database.sqlite data/state-meta.json 2>/dev/null || true
             git reset HEAD data/database.sqlite data/state-meta.json 2>/dev/null || true
-            echo "✅ Restored SQLite state from crosspost-state branch."
+            echo "✅ Restored state from crosspost-state branch."
           else
             echo "ℹ️ No existing crosspost-state branch found; starting fresh."
           fi
@@ -158,24 +141,21 @@ jobs:
           MIRROR_RETWEETS: ${{ vars.MIRROR_RETWEETS }}
           MIRROR_REPLIES: ${{ vars.MIRROR_REPLIES }}
           SYNC_DELETES: ${{ vars.SYNC_DELETES }}
+          SKIP_PROFILE_SYNC: ${{ vars.SKIP_PROFILE_SYNC }}
+          EVENT_LOG_LEVEL: ${{ vars.EVENT_LOG_LEVEL || 'warn' }}
           DRY_RUN: ${{ inputs.dry_run || false }}
           BACKFILL_LIMIT: ${{ inputs.backfill_limit || '' }}
         run: |
-          ARGS=("dist/index.js" "--run-once" "--no-web")
-          if [ "$DRY_RUN" = "true" ]; then
-            ARGS+=("--dry-run")
-          fi
-          if [ -n "$BACKFILL_LIMIT" ]; then
-            ARGS+=("--limit" "$BACKFILL_LIMIT")
-          fi
+          ARGS=("src/index.ts" "--run-once" "--no-web")
+          [ "$DRY_RUN" = "true" ] && ARGS+=("--dry-run")
+          [ -n "$BACKFILL_LIMIT" ] && ARGS+=("--limit" "$BACKFILL_LIMIT")
           bun "${ARGS[@]}"
 
-      - name: Scrub ephemeral secrets before saving state
+      - name: Scrub ephemeral secrets
         if: always() && steps.check_creds.outputs.ready == 'true'
-        run: |
-          rm -f config.json config.json.bak config.json.tmp .env data/.jwt-secret
+        run: rm -f config.json config.json.bak config.json.tmp .env data/.jwt-secret
 
-      - name: Save state to Actions cache (cache storage mode)
+      - name: Save state (cache mode)
         if: steps.check_creds.outputs.ready == 'true' && vars.STATE_STORAGE == 'cache' && inputs.dry_run != true
         uses: actions/cache/save@v4
         with:
@@ -184,16 +164,11 @@ jobs:
             data/state-meta.json
           key: crosspost-state-${{ github.run_id }}
 
-      - name: Persist SQLite state to orphan crosspost-state branch
+      - name: Persist state (branch mode)
         if: steps.check_creds.outputs.ready == 'true' && vars.STATE_STORAGE != 'cache' && inputs.dry_run != true
         run: |
-          if [ ! -f data/database.sqlite ]; then
-            echo "ℹ️ No database.sqlite produced; nothing to persist."
-            exit 0
-          fi
+          [ -f data/database.sqlite ] || exit 0
 
-          # Explicitly allowlist ONLY non-secret SQLite history and watermark metadata.
-          # Secrets live strictly in GitHub Secrets and are NEVER written to git.
           STATE_DIR="$(mktemp -d)"
           mkdir -p "$STATE_DIR/data"
           cp data/database.sqlite "$STATE_DIR/data/database.sqlite"
@@ -221,5 +196,5 @@ jobs:
           else
             git commit -m "chore(state): update crosspost history [skip ci]"
             git push origin HEAD:crosspost-state
-            echo "✅ Persisted crosspost state to crosspost-state branch."
+            echo "✅ Persisted state to crosspost-state branch."
           fi

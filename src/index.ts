@@ -42,7 +42,7 @@ import {
 } from './config-manager.js';
 import { DELETE_SYNC_MIN_MISSING_SPAN_MS, checkSourceTweet, syncDeletesForAccount } from './delete-sync.js';
 import { refreshDiscoveryDaily } from './discovery-runner.js';
-import { syncConfigFromEnv } from './env-sync.js';
+import { saveStateMetaFromConfig, syncConfigFromEnv } from './env-sync.js';
 import type { ErrorDetail } from './event-log.js';
 import { flushEventLog, logEvent } from './event-log.js';
 import {
@@ -5536,7 +5536,7 @@ async function runAccountTask(
           }
         }
 
-        if (bskyEnabled) {
+        if (bskyEnabled && process.env.SKIP_PROFILE_SYNC !== '1') {
           await maybeSyncMappingProfileInBackground(mapping, dryRun, logPrefix);
           await maybeSyncPinnedTweetDaily(mapping, dryRun, sessionKey, logPrefix);
         }
@@ -5789,6 +5789,7 @@ async function main(): Promise<void> {
       await runDeleteSyncPass(getConfig().mappings).catch((err) => {
         console.warn(`⚠️ Delete sync pass failed: ${describeError(err)}`);
       });
+      saveStateMetaFromConfig();
     }
     flushEventLog();
     dbService.checkpointWal();

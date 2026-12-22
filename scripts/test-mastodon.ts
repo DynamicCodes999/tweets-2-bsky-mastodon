@@ -29,10 +29,12 @@ const {
   uploadMediaToMastodon,
   verifyMastodonCredentials,
 } = await import('../src/mastodon.js');
-const { getConfig, isBskyTargetEnabled, isMastodonTargetEnabled } = await import('../src/config-manager.js');
+const { getConfig, isBskyTargetEnabled, isMastodonTargetEnabled, saveConfig } = await import(
+  '../src/config-manager.js'
+);
 const { dbService } = await import('../src/db.js');
 const { syncDeletesForAccount } = await import('../src/delete-sync.js');
-const { syncConfigFromEnv } = await import('../src/env-sync.js');
+const { saveStateMetaFromConfig, syncConfigFromEnv } = await import('../src/env-sync.js');
 const { processTweets } = await import('../src/index.js');
 
 let passed = 0;
@@ -50,7 +52,10 @@ await test('normalizes Mastodon instance URLs and handles', () => {
   assert.equal(normalizeMastodonInstanceUrl('https://Hachyderm.io///'), 'https://hachyderm.io');
   assert.equal(normalizeMastodonInstanceUrl('   '), undefined);
   assert.equal(formatMastodonHandle('@alice', 'https://mastodon.social'), '@alice@mastodon.social');
-  assert.equal(buildMastodonTargetKey('https://mastodon.social', '@alice@mastodon.social'), 'mastodon:mastodon.social/alice');
+  assert.equal(
+    buildMastodonTargetKey('https://mastodon.social', '@alice@mastodon.social'),
+    'mastodon:mastodon.social/alice',
+  );
 });
 
 // 2. Instance limits discovery & large-instance splitting
@@ -122,7 +127,13 @@ await test('verifies credentials, polls async 202 media uploads, and posts threa
     if (url.endsWith('/api/v1/accounts/verify_credentials')) {
       assert.equal(headers.get('Authorization'), 'Bearer secret-masto-token');
       return new Response(
-        JSON.stringify({ id: '42', username: 'alice', acct: 'alice', display_name: 'Alice', url: 'https://m.test/@alice' }),
+        JSON.stringify({
+          id: '42',
+          username: 'alice',
+          acct: 'alice',
+          display_name: 'Alice',
+          url: 'https://m.test/@alice',
+        }),
         { status: 200 },
       );
     }
@@ -438,6 +449,39 @@ await test('syncConfigFromEnv bootstraps Bluesky+Mastodon and Mastodon-only mapp
   });
   assert.ok(composed.includes('QT @someone:'));
   assert.ok(composed.includes('https://x.com/someone/status/1'));
+});
+
+// Verify non-secret sync metadata survives ephemeral config.json wipes (GitHub Actions)
+await test('saveStateMetaFromConfig preserves profile & pin sync state across config resets', () => {
+  const cfg = getConfig();
+  const dual = cfg.mappings.find((m) => m.bskyIdentifier === 'news.bsky.social');
+  assert.ok(dual);
+  dual.lastProfileSyncAt = '2026-12-21T12:00:00.000Z';
+  dual.lastPinnedTweetId = '987654321';
+  dual.bskyDid = 'did:plc:test123';
+  saveConfig(cfg);
+  saveStateMetaFromConfig();
+
+  // Simulate ephemeral runner wipe: delete config.json, then re-bootstrap from env
+  fs.rmSync(path.join(tempDir, 'config.json'), { force: true });
+  fs.rmSync(path.join(tempDir, 'config.json.bak'), { force: true });
+
+  syncConfigFromEnv({
+    TWITTER_AUTH_TOKEN: 'tok_a',
+    TWITTER_CT0: 'ct0_a',
+    TWITTER_TARGET_USERNAME: 'newsbot',
+    BLUESKY_IDENTIFIER: 'news.bsky.social',
+    BLUESKY_PASSWORD: 'app-password-1',
+    MASTODON_INSTANCE_URL: 'https://mastodon.social',
+    MASTODON_ACCESS_TOKEN: 'masto-token-1',
+    MIRROR_ONLY_NEW: '1',
+  });
+
+  const restored = getConfig().mappings.find((m) => m.bskyIdentifier === 'news.bsky.social');
+  assert.ok(restored);
+  assert.equal(restored.lastProfileSyncAt, '2026-12-21T12:00:00.000Z');
+  assert.equal(restored.lastPinnedTweetId, '987654321');
+  assert.equal(restored.bskyDid, 'did:plc:test123');
 });
 
 // Verify WAL checkpoint works cleanly (used before GitHub Actions commits SQLite)
